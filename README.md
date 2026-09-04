@@ -263,6 +263,23 @@ is then skipped forever.
 `scripts/user_live_visits_drain.py` is the drain counterpart, where deletion is what bounds the
 next round.
 
+#### Keep the producer's column list honest
+
+A producer that names its columns explicitly — the right default, so the JSONL shape cannot drift on
+its own — has to be re-checked whenever the source table changes. A column added upstream is
+invisible to a hardcoded list: the exported JSONL simply lacks the key, BigQuery loads it as NULL,
+and a drain deletes the source rows anyway. A keyset paging key that no longer covers the primary key
+fails just as quietly, skipping whatever rows sit past a batch boundary. Both are silent, and neither
+is recoverable from the export. Both producer scripts here therefore read the live table's columns and
+primary key before exporting anything, and fail the whole round when either disagrees with what the
+script believes — no rows exported is a far better outcome than rows exported without their new
+columns, and the next cron round picks the days back up once the script is corrected.
+
+A producer that deliberately exports only some of the table's columns cannot simply compare the two
+lists, so `douyin_creator_checkpoint_export.py` names the columns it skips as well
+(`IGNORED_COLUMNS`). Treating any unrecognised column as "presumably not needed" would put the
+silence right back.
+
 ### Archiving
 
 An empty `archive_dir` means source files are kept after a successful upload. `archive_layout: date`

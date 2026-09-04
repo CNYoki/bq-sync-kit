@@ -66,7 +66,15 @@ class FakeConnection:
         self.closed = True
 
 
-def make_row(uid: int, web_rid: str, day: date) -> tuple:
+def make_row(
+    uid: int,
+    web_rid: str,
+    day: date,
+    *,
+    follow_status: int = 0,
+    fans_club_level: int = -1,
+    fans_club_status: int = -1,
+) -> tuple:
     return (
         uid,
         web_rid,
@@ -78,7 +86,19 @@ def make_row(uid: int, web_rid: str, day: date) -> tuple:
         datetime(2026, 8, 23, 10, 0, 0),
         datetime(2026, 8, 23, 22, 30, 15),
         datetime(2026, 8, 23, 22, 30, 15),
+        follow_status,
+        fans_club_level,
+        fans_club_status,
+        7,
     )
+
+
+def schema_responses() -> list:
+    """verify_schema 会先问两次 information_schema，喂它真实的答案。"""
+    return [
+        [(name,) for name in drain.COLUMNS],
+        [(name,) for name in drain.KEY_COLUMNS],
+    ]
 
 
 # ---- 行编码 ----
@@ -89,6 +109,19 @@ def test_date_day_is_encoded_as_plain_date():
     assert record["date_day"] == "2026-08-24"
     assert record["uid"] == 1
     assert record["first_seen_at"] == "2026-08-23 10:00:00"
+
+
+def test_new_columns_are_encoded_as_integers():
+    """这四列 2026-09-01 才加上，当时漏了同步，导出的 JSONL 里根本没有这些 key。"""
+    record = json.loads(
+        drain.encode_row(
+            make_row(1, "rid", date(2026, 9, 3), follow_status=2, fans_club_level=10)
+        )
+    )
+    assert record["follow_status"] == 2
+    assert record["fans_club_level"] == 10
+    assert record["fans_club_status"] == -1
+    assert record["pay_grade_level"] == 7
 
 
 def test_null_columns_stay_null():
@@ -152,10 +185,38 @@ def test_export_pages_with_a_keyset_and_renames_atomically(tmp_path: Path):
     # 不留临时文件，说明 rename 走完了。
     assert list(tmp_path.iterdir()) == [path]
 
-    # 第一页不带游标，第二页从上一页最后一行的 (uid, web_rid) 接着取。
+    # 第一页不带游标，第二页从上一页最后一行的整个主键接着取。
     assert connection.queries[0][1] == (day, 2)
-    assert "(`uid`, `web_rid`) > (%s, %s)" in connection.queries[1][0]
-    assert connection.queries[1][1] == (day, 2, "b", 2)
+    assert (
+        "(`uid`, `web_rid`, `date_day`, `follow_status`, `fans_club_level`, "
+        "`fans_club_status`) > (%s, %s, %s, %s, %s, %s)"
+    ) in connection.queries[1][0]
+    assert connection.queries[1][1] == (day, 2, "b", day, 0, -1, -1, 2)
+
+
+def test_export_does_not_skip_rows_sharing_a_uid_and_web_rid(tmp_path: Path):
+    """分页键只有 (uid, web_rid) 时，边界切在同一个访客的多状态行中间会漏行。
+
+    主键 2026-09-01 扩成六段后同一个 (uid, web_rid, date_day) 可以有多行，而
+    cleanup 按 date_day 整天删，漏掉的行就直接没了。
+    """
+    day = date(2026, 9, 3)
+    first = [
+        make_row(1, "a", day, follow_status=0),
+        make_row(1, "a", day, follow_status=1),
+    ]
+    second = [make_row(1, "a", day, follow_status=2)]
+    connection = FakeConnection([first, second])
+
+    _, rows = asyncio.run(
+        drain.export_one_date(
+            connection, day=day, batch_size=2, out_dir=tmp_path
+        )
+    )
+
+    assert rows == 3
+    # 游标带上了 follow_status=1，第三行才追得回来。
+    assert connection.queries[1][1] == (day, 1, "a", day, 1, -1, -1, 2)
 
 
 def test_export_stops_on_a_short_page(tmp_path: Path):
@@ -174,7 +235,9 @@ def test_export_stops_on_a_short_page(tmp_path: Path):
 
 def test_export_writes_a_manifest_entry(tmp_path: Path, monkeypatch):
     day = date(2026, 8, 23)
-    connection = FakeConnection([[(day,)], [make_row(1, "a", day)]])
+    connection = FakeConnection(
+        schema_responses() + [[(day,)], [make_row(1, "a", day)]]
+    )
     monkeypatch.setattr(drain, "connect", _fake_connect(connection))
     manifest = tmp_path / "manifest.json"
 
@@ -198,7 +261,7 @@ def test_export_writes_a_manifest_entry(tmp_path: Path, monkeypatch):
 
 def test_export_skips_an_empty_day(tmp_path: Path, monkeypatch):
     day = date(2026, 8, 23)
-    connection = FakeConnection([[(day,)], []])
+    connection = FakeConnection(schema_responses() + [[(day,)], []])
     monkeypatch.setattr(drain, "connect", _fake_connect(connection))
     manifest = tmp_path / "manifest.json"
 
@@ -215,6 +278,53 @@ def test_export_skips_an_empty_day(tmp_path: Path, monkeypatch):
     # 没有数据就不该出现在 manifest 里，也不该留下一个空文件。
     assert json.loads(manifest.read_text())["files"] == []
     assert not (tmp_path / "out" / "user_live_visits_2026-08-23.jsonl").exists()
+
+
+# ---- 表结构核对 ----
+
+
+def test_verify_schema_accepts_the_real_table():
+    connection = FakeConnection(schema_responses())
+    asyncio.run(drain.verify_schema(connection))
+
+
+def test_verify_schema_rejects_a_column_the_script_does_not_know():
+    """正是 2026-09-01 加了四列没同步 COLUMNS 时该拦下的那一种。"""
+    responses = schema_responses()
+    responses[0] = responses[0] + [("new_column",)]
+    connection = FakeConnection(responses)
+
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(drain.verify_schema(connection))
+    assert "new_column" in str(excinfo.value)
+
+
+def test_verify_schema_rejects_a_missing_column():
+    responses = schema_responses()
+    responses[0] = [row for row in responses[0] if row[0] != "nick_name"]
+    connection = FakeConnection(responses)
+
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(drain.verify_schema(connection))
+    assert "nick_name" in str(excinfo.value)
+
+
+def test_verify_schema_rejects_a_primary_key_wider_than_the_paging_key():
+    """主键变宽而分页键没跟上，就会在批次边界漏行。"""
+    responses = schema_responses()
+    responses[1] = responses[1] + [("pay_grade_level",)]
+    connection = FakeConnection(responses)
+
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(drain.verify_schema(connection))
+    assert "漏行" in str(excinfo.value)
+
+
+def test_verify_schema_rejects_a_missing_table():
+    connection = FakeConnection([[]])
+
+    with pytest.raises(SystemExit):
+        asyncio.run(drain.verify_schema(connection))
 
 
 def _fake_connect(connection: FakeConnection):

@@ -53,6 +53,10 @@ DEFAULT_SOURCE_TIMEZONE = "Asia/Shanghai"
 
 # 显式列出列名，不用 SELECT *：将来加列时 JSONL 的结构不会悄悄跟着变。
 # id 只用于 keyset 分页，不输出。
+#
+# 代价是加列必须手动同步到这里，而漏改是静默的：JSONL 少一个 key，BigQuery 那边
+# load 成 NULL，而这个 job 一旦把某天登记进状态表就不会再导第二遍，那几列从此就是
+# NULL。所以开工前用 verify_schema() 拿真实表结构对一遍，对不上就整轮失败。
 COLUMNS: tuple[str, ...] = (
     "biz_key",
     "page_count",
@@ -61,6 +65,24 @@ COLUMNS: tuple[str, ...] = (
     "created_at",
     "updated_at",
 )
+
+# 源表里存在但**故意**不导出的列，必须显式列全：verify_schema() 拿
+# COLUMNS + 这里 和真实表结构比对，任何一个不认识的列都会让导出停下来。放任
+# "不认识就当不用导"，就等于把漏改列名这件事又变回静默的。
+#
+# id / checkpoint_name / done 只用于筛选和分页；max_cursor / last_error 是爬虫的
+# 内部状态，仓里用不上。
+IGNORED_COLUMNS: tuple[str, ...] = (
+    "id",
+    "checkpoint_name",
+    "done",
+    "max_cursor",
+    "last_error",
+)
+
+# keyset 分页键。id 是自增主键、单列唯一，按它翻页不会漏行；主键要是哪天不再是
+# 单独的 id，这个前提就没了，verify_schema() 会拦下来。
+KEY_COLUMN = "id"
 
 # 输出到 BigQuery 时的列名：biz_key 存的就是 sec_user_id，改叫 sec_uid 和仓里其他
 # 抖音表对齐。
@@ -190,6 +212,52 @@ def _validate_identifier(name: str, *, what: str) -> str:
     return name
 
 
+async def verify_schema(connection) -> None:
+    """开工前拿真实表结构对一遍列名和主键，对不上就整轮失败。
+
+    这个 job 没有 cleanup，源端数据不会丢，但漏掉一列同样补不回来：某天导过之后
+    就被状态表挡住了，不会再导第二遍，那几列在 BigQuery 里从此是 NULL。整轮失败
+    只是让这些天先不导，等人把脚本改对，下一轮 cron 自己会补上。
+    """
+    rows = await _fetch(
+        connection,
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s",
+        (TABLE,),
+    )
+    actual = {row[0] for row in rows}
+    if not actual:
+        raise SystemExit(f"表 {TABLE} 不存在，或者当前账号看不到它")
+    known = set(COLUMNS).union(IGNORED_COLUMNS)
+    missing = sorted(known.difference(actual))
+    unknown = sorted(actual.difference(known))
+    if missing:
+        raise SystemExit(
+            f"{TABLE} 里找不到脚本要用的列: {missing}。"
+            "请对照真实表结构改 COLUMNS / IGNORED_COLUMNS。"
+        )
+    if unknown:
+        raise SystemExit(
+            f"{TABLE} 多出脚本不认识的列: {unknown}。要导就加进 COLUMNS 和 "
+            "build_converters()（并同步 BigQuery 那张表），不导就加进 "
+            "IGNORED_COLUMNS 显式声明。"
+        )
+
+    rows = await _fetch(
+        connection,
+        "SELECT COLUMN_NAME FROM information_schema.STATISTICS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
+        "AND INDEX_NAME = 'PRIMARY'",
+        (TABLE,),
+    )
+    primary_key = {row[0] for row in rows}
+    if primary_key != {KEY_COLUMN}:
+        raise SystemExit(
+            f"{TABLE} 的主键是 {sorted(primary_key)}，而分页按 `{KEY_COLUMN}` 翻——"
+            "分页键不唯一会在批次边界漏行。"
+        )
+
+
 async def fetch_exported_dates(
     connection, *, state_table: str, project_name: str, job_name: str
 ) -> set[date]:
@@ -268,7 +336,7 @@ async def export_one_date(
         "WHERE `checkpoint_name` = %s AND `done` = 1 "
         "AND `updated_at` >= %s AND `updated_at` < %s"
     )
-    order = " ORDER BY `id` LIMIT %s"
+    order = f" ORDER BY `{KEY_COLUMN}` LIMIT %s"
     day_start = datetime.combine(day, datetime.min.time())
     day_end = day_start + timedelta(days=1)
 
@@ -337,6 +405,7 @@ async def command_export(args: argparse.Namespace) -> int:
     connection = await connect(args.dsn)
     entries: list[dict[str, Any]] = []
     try:
+        await verify_schema(connection)
         candidates = await fetch_dates(connection, boundary=boundary)
         dates = [day for day in candidates if day not in skip]
         logger.info(
