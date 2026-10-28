@@ -480,6 +480,9 @@ class SyncRunner:
                 files = files[:limit_per_job]
 
             job_summary.discovered = len(files)
+            archive_display = job.archive_dir or "(不归档)"
+            if job.archive_dir and job.archive_compression != "none":
+                archive_display += f" ({job.archive_compression})"
             for file in files:
                 logger.info(
                     "[dry-run] %s: %s (%s) -> %s, archive_dir=%s, cleanup=%s",
@@ -487,7 +490,7 @@ class SyncRunner:
                     file.path,
                     file.segment_date.isoformat(),
                     file.target_table or job.target_table,
-                    job.archive_dir or "(不归档)",
+                    archive_display,
                     job.cleanup.display or "(不清理)",
                 )
 
@@ -665,6 +668,7 @@ class SyncRunner:
                 file_sha256=metadata.sha256 if metadata else "",
                 keep_date_subdir=job.archive_layout == "date",
                 segment_date=file.segment_date,
+                compress=job.archive_compression == "gzip",
             )
         except Exception as exc:
             summary.archive_failed += 1

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date
+import gzip
 import os
 import time
 
@@ -143,3 +144,68 @@ def test_move_to_archive_with_date_layout(tmp_path):
     )
 
     assert moved.parent == (tmp_path / "archive" / "2026-08-18").resolve()
+
+
+def test_move_to_archive_compresses_to_gz(tmp_path):
+    source = write(tmp_path / "data" / "events_2026-08-18.jsonl", '{"a":1}\n')
+    source.chmod(0o644)
+
+    moved = move_to_archive(
+        source, archive_dir="archive", root=tmp_path, compress=True
+    )
+
+    assert moved.name == "events_2026-08-18.jsonl.gz"
+    assert gzip.decompress(moved.read_bytes()) == b'{"a":1}\n'
+    assert not source.exists()
+    # 权限跟着源文件走，不是 mkstemp 的 0600。
+    assert moved.stat().st_mode & 0o777 == 0o644
+    # 临时文件没留下。
+    assert [p.name for p in moved.parent.iterdir()] == [moved.name]
+
+
+def test_compressed_archive_keeps_both_files_on_name_clash(tmp_path):
+    source = write(tmp_path / "data" / "events_2026-08-18.jsonl", "a\n")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "events_2026-08-18.jsonl.gz").write_bytes(gzip.compress(b"b\n"))
+
+    moved = move_to_archive(
+        source, archive_dir=str(archive), root=tmp_path, compress=True
+    )
+
+    assert moved.name.startswith("events_2026-08-18_")
+    assert moved.name.endswith(".jsonl.gz")
+    assert gzip.decompress(moved.read_bytes()) == b"a\n"
+    assert gzip.decompress(
+        (archive / "events_2026-08-18.jsonl.gz").read_bytes()
+    ) == b"b\n"
+
+
+def test_already_gzipped_source_is_not_compressed_again(tmp_path):
+    source = tmp_path / "data" / "events_2026-08-18.jsonl.gz"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(gzip.compress(b'{"a":1}\n'))
+
+    moved = move_to_archive(
+        source, archive_dir="archive", root=tmp_path, compress=True
+    )
+
+    assert moved.name == "events_2026-08-18.jsonl.gz"
+    assert gzip.decompress(moved.read_bytes()) == b'{"a":1}\n'
+
+
+def test_failed_compression_leaves_source_in_place(tmp_path, monkeypatch):
+    source = write(tmp_path / "data" / "events_2026-08-18.jsonl", "a\n")
+
+    def explode(*args, **kwargs):
+        raise OSError("磁盘满了")
+
+    monkeypatch.setattr("bq_sync_kit.discovery.shutil.copyfileobj", explode)
+
+    with pytest.raises(OSError):
+        move_to_archive(
+            source, archive_dir="archive", root=tmp_path, compress=True
+        )
+
+    assert source.read_text(encoding="utf-8") == "a\n"
+    assert list((tmp_path / "archive").iterdir()) == []

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date
+import gzip
 from pathlib import Path
 
 import pytest
@@ -244,3 +245,26 @@ async def test_only_selected_project_runs(tmp_path, base_document):
     with pytest.raises(Exception, match="未知项目"):
         runner_two, _ = make_runner(base_document, FakeLoader())
         await runner_two.run(projects=["ghost"])
+
+
+async def test_archive_can_gzip_the_file(tmp_path, base_document):
+    write(tmp_path / "data" / "events_2026-08-18.jsonl")
+    job = base_document["projects"][0]["jobs"][0]
+    job["archive_dir"] = "archive"
+    job["archive_compression"] = "gzip"
+    loader = FakeLoader()
+    runner, settings = make_runner(base_document, loader)
+
+    summary = await runner.run(boundary_date=date(2026, 8, 20))
+
+    assert (summary.succeeded, summary.archived) == (1, 1)
+    # 上传读的还是未压缩的源文件，压缩只发生在归档这一步。
+    assert loader.calls[0]["path"].name == "events_2026-08-18.jsonl"
+    archived = tmp_path / "archive" / "events_2026-08-18.jsonl.gz"
+    assert gzip.decompress(archived.read_bytes()) == b'{"a":1}\n'
+    assert not (tmp_path / "data" / "events_2026-08-18.jsonl").exists()
+
+    repository = SyncRepository(settings.mysql)
+    async with repository:
+        records = await repository.recent_records()
+    assert records[0]["archived_path"] == str(archived.resolve())

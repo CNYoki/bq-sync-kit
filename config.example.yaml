@@ -53,6 +53,8 @@ projects:
         # 留空表示上传成功后保留源文件。
         archive_dir: /data1/
         archive_layout: flat     # flat | date（date 会按数据日期建子目录）
+        # none | gzip（gzip 归档时直接压成 .gz，源文件压完才删）
+        archive_compression: none
 
   # ---- 项目二：文件名里是 YYYYMMDD ----
   - name: b
@@ -84,6 +86,7 @@ projects:
         target_table: aaa.raw_batch_out
         archive_dir: /data1/archive/
         archive_layout: date
+        archive_compression: gzip
 
   # ---- 项目四：数据不在文件里，靠外挂脚本从 MySQL 导出 ----
   - name: d

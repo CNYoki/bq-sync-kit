@@ -38,6 +38,7 @@ _INHERITABLE_KEYS = frozenset(
         "root",
         "archive_dir",
         "archive_layout",
+        "archive_compression",
         "date_source",
         "date_pattern",
         "date_format",
@@ -64,6 +65,7 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
     "root": "",
     "archive_dir": "",
     "archive_layout": "flat",
+    "archive_compression": "none",
     "date_source": "filename",
     "date_pattern": DEFAULT_DATE_PATTERN,
     "date_format": DEFAULT_DATE_FORMAT,
@@ -83,6 +85,7 @@ _BUILTIN_DEFAULTS: dict[str, Any] = {
 
 _VALID_DATE_SOURCES = frozenset({"filename", "path", "mtime"})
 _VALID_ARCHIVE_LAYOUTS = frozenset({"flat", "date"})
+_VALID_ARCHIVE_COMPRESSIONS = frozenset({"none", "gzip"})
 _VALID_WRITE_DISPOSITIONS = frozenset(
     {"WRITE_APPEND", "WRITE_TRUNCATE", "WRITE_EMPTY"}
 )
@@ -371,6 +374,7 @@ class SyncJob:
     target_table: str
     archive_dir: str
     archive_layout: str
+    archive_compression: str
     root: Path
     date_source: str
     date_pattern: str
@@ -613,6 +617,13 @@ def _build_job(
             f"{', '.join(sorted(_VALID_ARCHIVE_LAYOUTS))}"
         )
 
+    archive_compression = str(resolved["archive_compression"]).strip().lower()
+    if archive_compression not in _VALID_ARCHIVE_COMPRESSIONS:
+        raise ConfigError(
+            f"{where}.archive_compression 仅支持 "
+            f"{', '.join(sorted(_VALID_ARCHIVE_COMPRESSIONS))}"
+        )
+
     root_value = str(resolved["root"]).strip()
     root = Path(root_value) if root_value else base_dir
     if not root.is_absolute():
@@ -641,6 +652,7 @@ def _build_job(
         target_table=target_table,
         archive_dir=str(resolved["archive_dir"]).strip(),
         archive_layout=archive_layout,
+        archive_compression=archive_compression,
         root=root,
         date_source=date_source,
         date_pattern=date_pattern,

@@ -120,7 +120,7 @@ include:
 ### Inheritable keys
 
 `project_id`, `credentials_path`, `location`, `timezone`, `root`, `archive_dir`,
-`archive_layout`, `date_source`, `date_pattern`, `date_format`, `recursive`,
+`archive_layout`, `archive_compression`, `date_source`, `date_pattern`, `date_format`, `recursive`,
 `skip_empty_files`, `autodetect_schema`, `ignore_unknown_values`,
 `max_bad_records`, `write_disposition`, `upload_timeout_seconds`,
 `job_timeout_seconds`, `notification`, `producer`, `cleanup`, `require_past_date`.
@@ -287,6 +287,14 @@ creates subdirectories under the archive directory by data date. If the archive 
 within the scan scope it is excluded automatically, and files with the same name will not overwrite
 one another (a content-digest prefix is prepended). A failed archive affects only that one file —
 its status remains `success`, and the move is retried on the next run.
+
+`archive_compression: gzip` gzips the file into the archive instead of moving it, so
+`events_2026-08-18.jsonl` is archived as `events_2026-08-18.jsonl.gz`. The compressed file is
+written to a temporary name in the archive directory and renamed into place, and the source file is
+only removed once that has succeeded — an interrupted run leaves the source where it is rather than
+a truncated `.gz` that looks archived. A source that is already named `.gz` is moved as is. Note
+that this happens *after* the upload, so BigQuery still reads the uncompressed file; compression
+only affects what the archive costs to keep.
 
 ### Failure notifications
 

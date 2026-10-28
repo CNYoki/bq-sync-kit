@@ -6,11 +6,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 import glob as globlib
+import gzip
 import hashlib
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 
 from bq_sync_kit.config import SyncJob
 
@@ -140,6 +143,35 @@ def discover_files(job: SyncJob, *, today: date) -> list[DiscoveredFile]:
     )
 
 
+def gzip_to(source: Path, destination: Path) -> None:
+    """把 source 压成 destination；先写临时文件再改名。
+
+    中途崩掉只会在归档目录留下一个 .part，不会留下一个看着完整、其实截断的
+    .gz——那种文件后面会被当成归档成功的结果。改名之前 fsync 是因为紧接着就
+    要删源文件，这是整条链路上唯一不可逆的一步。
+    """
+    handle, raw_temp = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.", suffix=".part"
+    )
+    temp = Path(raw_temp)
+    try:
+        with os.fdopen(handle, "wb") as raw:
+            # filename 用源文件名，gunzip -N / zcat -l 看到的才是它而不是 .part。
+            with gzip.GzipFile(
+                filename=source.name, mode="wb", fileobj=raw
+            ) as target, source.open("rb") as origin:
+                shutil.copyfileobj(origin, target, 1024 * 1024)
+            raw.flush()
+            os.fsync(raw.fileno())
+        # mkstemp 建出来的是 0600，不照搬源文件的权限和 mtime 的话，压缩归档
+        # 和普通搬移留下的文件就不是一回事了。
+        shutil.copystat(source, temp)
+        os.replace(temp, destination)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
 def move_to_archive(
     path: Path,
     *,
@@ -148,6 +180,7 @@ def move_to_archive(
     file_sha256: str = "",
     keep_date_subdir: bool = False,
     segment_date: date | None = None,
+    compress: bool = False,
 ) -> Path:
     """把已同步的文件搬到归档目录，且不覆盖同名文件。"""
     source = path.resolve()
@@ -157,18 +190,26 @@ def move_to_archive(
     if keep_date_subdir and segment_date is not None:
         destination_dir = destination_dir / segment_date.isoformat()
 
+    # 已经是 .gz 的文件不再套一层。
+    compress = compress and source.suffix != ".gz"
+    suffix = source.suffix + ".gz" if compress else source.suffix
+
     destination_dir.mkdir(parents=True, exist_ok=True)
-    destination = destination_dir / source.name
+    destination = destination_dir / f"{source.stem}{suffix}"
     if destination.exists():
         digest = (file_sha256 or sha256_file(source))[:12]
-        destination = destination_dir / f"{source.stem}_{digest}{source.suffix}"
+        destination = destination_dir / f"{source.stem}_{digest}{suffix}"
         sequence = 2
         while destination.exists():
             destination = (
-                destination_dir
-                / f"{source.stem}_{digest}_{sequence}{source.suffix}"
+                destination_dir / f"{source.stem}_{digest}_{sequence}{suffix}"
             )
             sequence += 1
+
+    if compress:
+        gzip_to(source, destination)
+        source.unlink()
+        return destination.resolve()
 
     moved = shutil.move(str(source), str(destination))
     return Path(moved).resolve()
