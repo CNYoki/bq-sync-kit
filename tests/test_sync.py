@@ -268,3 +268,96 @@ async def test_archive_can_gzip_the_file(tmp_path, base_document):
     async with repository:
         records = await repository.recent_records()
     assert records[0]["archived_path"] == str(archived.resolve())
+
+
+class ContentLoader(FakeLoader):
+    """上传时把文件内容记下来——追加段是临时文件，上传完就删了。"""
+
+    def __init__(self, fail_for: set[str] | None = None):
+        super().__init__(fail_for)
+        self.contents: list[str] = []
+
+    def load(self, *, job_id, path: Path, target_table, settings) -> LoadResult:
+        self.contents.append(path.read_text(encoding="utf-8"))
+        return super().load(
+            job_id=job_id, path=path, target_table=target_table, settings=settings
+        )
+
+
+def append(path: Path, content: str) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(content)
+
+
+async def test_rows_appended_after_upload_are_loaded_alone(tmp_path, base_document):
+    """进仓后没归档成功、爬虫又往里追加：只传追加的行，不能整份重传。"""
+    source = write(tmp_path / "data" / "events_2026-08-18.jsonl", '{"a":1}\n')
+    loader = ContentLoader()
+
+    first, _ = make_runner(base_document, loader)
+    assert (await first.run(boundary_date=date(2026, 8, 20))).succeeded == 1
+
+    append(source, '{"a":2}\n{"a":3}\n')
+    base_document["projects"][0]["jobs"][0]["archive_dir"] = "archive"
+    second, _ = make_runner(base_document, loader)
+    summary = await second.run(boundary_date=date(2026, 8, 20))
+
+    assert (summary.succeeded, summary.failed, summary.archived) == (1, 0, 1)
+    assert loader.contents == ['{"a":1}\n', '{"a":2}\n{"a":3}\n']
+    # 归档的是追加后的整份文件。
+    assert (tmp_path / "archive" / "events_2026-08-18.jsonl").read_text(
+        encoding="utf-8"
+    ) == '{"a":1}\n{"a":2}\n{"a":3}\n'
+
+    # 同一份内容再出现（比如归档又失败了）就是已同步，不会再传。
+    write(source, '{"a":1}\n{"a":2}\n{"a":3}\n')
+    third, _ = make_runner(base_document, loader)
+    summary = await third.run(boundary_date=date(2026, 8, 20))
+    assert (summary.skipped, summary.succeeded) == (1, 0)
+    assert len(loader.contents) == 2
+
+
+async def test_a_failed_append_upload_retries_only_the_appended_rows(
+    tmp_path, base_document
+):
+    source = write(tmp_path / "data" / "events_2026-08-18.jsonl", '{"a":1}\n')
+    first, _ = make_runner(base_document, ContentLoader())
+    await first.run(boundary_date=date(2026, 8, 20))
+    append(source, '{"a":2}\n')
+
+    class FailOnce(ContentLoader):
+        def load(self, **kwargs):
+            if not self.contents:
+                self.contents.append("(failed)")
+                raise RuntimeError("boom")
+            return super().load(**kwargs)
+
+    loader = FailOnce()
+    failed = await make_runner(base_document, loader)[0].run(
+        boundary_date=date(2026, 8, 20)
+    )
+    assert failed.failed == 1
+
+    retried = await make_runner(base_document, loader)[0].run(
+        boundary_date=date(2026, 8, 20)
+    )
+    assert retried.succeeded == 1
+    assert loader.contents == ["(failed)", '{"a":2}\n']
+
+
+async def test_a_rewritten_file_is_not_reloaded(tmp_path, base_document):
+    """不是追加而是改写：整份重传会产生重复行，宁可停下来报警。"""
+    source = write(tmp_path / "data" / "events_2026-08-18.jsonl", '{"a":1}\n')
+    loader = ContentLoader()
+    await make_runner(base_document, loader)[0].run(boundary_date=date(2026, 8, 20))
+
+    write(source, '{"a":9}\n{"a":2}\n')
+    notifier = RecordingNotifier()
+    summary = await make_runner(base_document, loader, notifier)[0].run(
+        boundary_date=date(2026, 8, 20)
+    )
+
+    assert (summary.succeeded, summary.failed) == (0, 1)
+    assert len(loader.contents) == 1
+    assert source.exists()
+    assert "不是在末尾追加" in notifier.messages[0][1]
