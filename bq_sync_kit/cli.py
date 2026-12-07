@@ -132,7 +132,12 @@ def command_list(settings: KitSettings, args: argparse.Namespace) -> int:
         )
         print(
             f"    archive      : {job.archive_dir or '(不归档)'}"
-            + (f" layout={job.archive_layout}" if job.archive_dir else "")
+            + (
+                f" layout={job.archive_layout}"
+                f" compression={job.archive_compression}"
+                if job.archive_dir
+                else ""
+            )
         )
         if job.producer.enabled:
             print(

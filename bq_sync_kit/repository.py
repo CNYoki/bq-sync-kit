@@ -191,18 +191,66 @@ class SyncRepository:
                 )
 
     async def is_successful(
-        self, project_name: str, job_name: str, path: Path
+        self,
+        project_name: str,
+        job_name: str,
+        path: Path,
+        *,
+        sha256: str | None = None,
     ) -> bool:
+        """这个路径是否已经同步成功。
+
+        传了 sha256 时还要求内容一致：同一路径换了内容（producer 把迟到的行
+        导到同名文件里）不算已同步，交给 reserve_attempt 按新文件重新登记。
+        """
+        record = await self.file_state(project_name, job_name, path)
+        if record is None or record["status"] != STATUS_SUCCESS:
+            return False
+        return sha256 is None or record["file_sha256"] == sha256
+
+    async def file_state(
+        self, project_name: str, job_name: str, path: Path
+    ) -> dict[str, Any] | None:
+        """这个路径在状态表里的记录（status / file_sha256 / file_size），没有就是 None。"""
         table = self.table
         async with self.engine.connect() as connection:
-            status = await connection.scalar(
-                select(table.c.status).where(
+            record = (
+                await connection.execute(
+                    select(
+                        table.c.status, table.c.file_sha256, table.c.file_size
+                    ).where(
+                        table.c.project_name == project_name,
+                        table.c.job_name == job_name,
+                        table.c.file_key == compute_file_key(path),
+                    )
+                )
+            ).mappings().first()
+        return dict(record) if record is not None else None
+
+    async def mark_content_extended(
+        self,
+        project_name: str,
+        job_name: str,
+        path: Path,
+        *,
+        sha256: str,
+        size: int,
+    ) -> None:
+        """追加的那一段进仓之后，把整份文件的记录改成追加后的内容。
+
+        这样下一轮看到的 sha256 对得上，就会当成已同步跳过，而不是再追加一次。
+        """
+        table = self.table
+        async with self.engine.begin() as connection:
+            await connection.execute(
+                table.update()
+                .where(
                     table.c.project_name == project_name,
                     table.c.job_name == job_name,
                     table.c.file_key == compute_file_key(path),
                 )
+                .values(file_sha256=sha256, file_size=size, synced_at=datetime.now())
             )
-        return status == STATUS_SUCCESS
 
     async def reserve_attempt(
         self, metadata: FileSyncMetadata, *, cleanup_required: bool = False

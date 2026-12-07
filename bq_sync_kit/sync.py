@@ -23,9 +23,11 @@ from bq_sync_kit.discovery import (
     digest_file,
     discover_files,
     move_to_archive,
+    prefix_matches,
+    write_tail,
 )
 from bq_sync_kit.hooks import HookError, cleanup_env, run_hook, run_producer
-from bq_sync_kit.models import CLEANUP_DONE, CLEANUP_FAILED
+from bq_sync_kit.models import CLEANUP_DONE, CLEANUP_FAILED, STATUS_SUCCESS
 from bq_sync_kit.notifier import FailureNotifier
 from bq_sync_kit.repository import FileSyncMetadata, SyncRepository
 
@@ -480,6 +482,9 @@ class SyncRunner:
                 files = files[:limit_per_job]
 
             job_summary.discovered = len(files)
+            archive_display = job.archive_dir or "(不归档)"
+            if job.archive_dir and job.archive_compression != "none":
+                archive_display += f" ({job.archive_compression})"
             for file in files:
                 logger.info(
                     "[dry-run] %s: %s (%s) -> %s, archive_dir=%s, cleanup=%s",
@@ -487,7 +492,7 @@ class SyncRunner:
                     file.path,
                     file.segment_date.isoformat(),
                     file.target_table or job.target_table,
-                    job.archive_dir or "(不归档)",
+                    archive_display,
                     job.cleanup.display or "(不清理)",
                 )
 
@@ -505,15 +510,41 @@ class SyncRunner:
         )
         for file in files:
             try:
-                if await self.repository.is_successful(
-                    job.project_name, job.job_name, file.path
+                stat_before = file.path.stat()
+                digest = await asyncio.to_thread(self.digest_function, file.path)
+                stat_after = file.path.stat()
+                if (
+                    stat_before.st_size != stat_after.st_size
+                    or stat_before.st_mtime_ns != stat_after.st_mtime_ns
                 ):
+                    raise RuntimeError(f"计算摘要期间文件仍在写入: {file.path}")
+
+                size = stat_after.st_size
+                state = await self.repository.file_state(
+                    job.project_name, job.job_name, file.path
+                )
+                synced = state is not None and state["status"] == STATUS_SUCCESS
+                # 只认「同路径且同内容」为已同步。producer 每次导出都写到同一个
+                # 按日期命名的路径，源端在 cleanup 之后又补写进来的迟到行会以同名
+                # 新内容再出现；只比路径的话它会被当成已同步跳过，既不上传也不
+                # cleanup，于是每轮被重新导出、重新归档一份，永远出不了循环。
+                if synced and state["file_sha256"] == digest.sha256:
                     summary.skipped += 1
                     logger.info("已同步，跳过: %s", file.path)
                     # 上一轮归档失败的文件在这里补做。
-                    await self._archive_file(job, file, summary)
+                    await self._archive_file(
+                        job, file, summary, sha256=digest.sha256, size=size
+                    )
                     continue
-                await self._sync_one(job, file, summary)
+                if synced and not job.producer.enabled:
+                    # 没有 producer 的文件是爬虫直接写的。同路径内容变了，只可能
+                    # 是进仓后归档没成功、文件留在原地又被追加了。整份重传会让已经
+                    # 进仓的行在 BigQuery 里再出现一次，所以只传追加的那一段。
+                    await self._sync_appended(
+                        job, file, summary, digest, size, state
+                    )
+                    continue
+                await self._sync_one(job, file, summary, digest, size)
             except Exception as exc:
                 # 单个文件出错不影响同一 job 内其他文件和其他项目。
                 summary.failed += 1
@@ -529,18 +560,90 @@ class SyncRunner:
                 )
         return summary
 
-    async def _sync_one(
-        self, job: SyncJob, file: DiscoveredFile, summary: JobSummary
+    async def _sync_appended(
+        self,
+        job: SyncJob,
+        file: DiscoveredFile,
+        summary: JobSummary,
+        digest: FileDigest,
+        size: int,
+        state: dict,
     ) -> None:
-        stat_before = file.path.stat()
-        digest = await asyncio.to_thread(self.digest_function, file.path)
-        stat_after = file.path.stat()
-        if (
-            stat_before.st_size != stat_after.st_size
-            or stat_before.st_mtime_ns != stat_after.st_mtime_ns
-        ):
-            raise RuntimeError(f"计算摘要期间文件仍在写入: {file.path}")
+        """已进仓的文件被追加了：只上传新增的行，然后把记录改成追加后的内容。
 
+        追加段单独记一条状态（路径后缀 .append-from-<偏移>），失败了下一轮还是
+        只重试这一段；主记录要等这一段进仓之后才改，中途崩溃也不会整份重传。
+        """
+        previous_size = int(state["file_size"])
+        previous_sha = state["file_sha256"]
+        appended = size > previous_size and await asyncio.to_thread(
+            prefix_matches, file.path, previous_size, previous_sha
+        )
+        if not appended:
+            raise RuntimeError(
+                f"已同步的文件被改写了（不是在末尾追加）: {file.path} "
+                f"进仓时 {previous_size} 字节 sha256={previous_sha[:12]}，"
+                f"现在 {size} 字节 sha256={digest.sha256[:12]}。"
+                "整份重传会在 BigQuery 里产生重复行，已跳过这个文件，请人工确认"
+            )
+
+        record_path = file.path.with_name(
+            f"{file.path.name}.append-from-{previous_size}"
+        )
+        tail = await asyncio.to_thread(write_tail, file.path, previous_size)
+        try:
+            tail_digest = await asyncio.to_thread(self.digest_function, tail)
+            logger.warning(
+                "已进仓的文件被追加了 %d 字节（%d 行），只上传追加部分: %s",
+                size - previous_size,
+                tail_digest.line_count,
+                file.path,
+            )
+            loaded = await self.repository.is_successful(
+                job.project_name,
+                job.job_name,
+                record_path,
+                sha256=tail_digest.sha256,
+            ) or await self._sync_one(
+                job,
+                file,
+                summary,
+                tail_digest,
+                size - previous_size,
+                load_path=tail,
+                record_path=record_path,
+            )
+        finally:
+            tail.unlink(missing_ok=True)
+        if not loaded:
+            return
+
+        await self.repository.mark_content_extended(
+            job.project_name,
+            job.job_name,
+            file.path,
+            sha256=digest.sha256,
+            size=size,
+        )
+        await self._archive_file(job, file, summary, sha256=digest.sha256, size=size)
+
+    async def _sync_one(
+        self,
+        job: SyncJob,
+        file: DiscoveredFile,
+        summary: JobSummary,
+        digest: FileDigest,
+        size: int,
+        *,
+        load_path: Path | None = None,
+        record_path: Path | None = None,
+    ) -> bool:
+        """上传一份文件并记账，成功返回 True。
+
+        load_path / record_path 给追加段用：上传的是临时文件，状态记在单独的
+        路径名下，不跑 cleanup，也不在这里归档（由调用方归档整份文件）。
+        """
+        partial = record_path is not None
         if (
             file.expected_rows is not None
             and file.expected_rows != digest.line_count
@@ -554,20 +657,21 @@ class SyncRunner:
         metadata = FileSyncMetadata(
             project_name=job.project_name,
             job_name=job.job_name,
-            path=file.path,
+            path=record_path or file.path,
             segment_date=file.segment_date,
-            size=stat_after.st_size,
+            size=size,
             sha256=digest.sha256,
             target_table=file.target_table or job.target_table,
             expected_rows=file.expected_rows,
-            cleanup_token=file.cleanup_token,
+            cleanup_token="" if partial else file.cleanup_token,
         )
+        cleanup = job.cleanup.enabled and not partial
         attempt = await self.repository.reserve_attempt(
-            metadata, cleanup_required=job.cleanup.enabled
+            metadata, cleanup_required=cleanup
         )
         # 文件已经通过校验并落库（有 sha256、有“必须 load 这个文件”的记录），
         # 到这里就算本工具正确收下了数据，可以让源端把已导出的行删掉。
-        if job.cleanup.enabled and not attempt.cleanup_done:
+        if cleanup and not attempt.cleanup_done:
             try:
                 await self._run_cleanup(
                     job,
@@ -609,7 +713,7 @@ class SyncRunner:
             result: LoadResult = await asyncio.to_thread(
                 self.loader.load,
                 job_id=attempt.job_id,
-                path=file.path,
+                path=load_path or file.path,
                 target_table=metadata.target_table,
                 settings=job.bigquery,
             )
@@ -632,7 +736,7 @@ class SyncRunner:
                     f"错误: {error_message}"
                 ),
             )
-            return
+            return False
 
         await self.repository.mark_success(
             metadata, result.job_id, result.output_rows
@@ -644,7 +748,11 @@ class SyncRunner:
             result.output_rows,
             result.job_id,
         )
-        await self._archive_file(job, file, summary, metadata=metadata)
+        if not partial:
+            await self._archive_file(
+                job, file, summary, metadata=metadata, sha256=digest.sha256, size=size
+            )
+        return True
 
     async def _archive_file(
         self,
@@ -653,7 +761,10 @@ class SyncRunner:
         summary: JobSummary,
         *,
         metadata: FileSyncMetadata | None = None,
+        sha256: str = "",
+        size: int | None = None,
     ) -> None:
+        """sha256 / size 是进仓时的内容：源文件之后又变了的话，归档会拒绝。"""
         if not job.archive_dir:
             return
         try:
@@ -662,9 +773,11 @@ class SyncRunner:
                 file.path,
                 archive_dir=job.archive_dir,
                 root=job.root,
-                file_sha256=metadata.sha256 if metadata else "",
+                file_sha256=sha256,
+                expected_size=size,
                 keep_date_subdir=job.archive_layout == "date",
                 segment_date=file.segment_date,
+                compress=job.archive_compression == "gzip",
             )
         except Exception as exc:
             summary.archive_failed += 1

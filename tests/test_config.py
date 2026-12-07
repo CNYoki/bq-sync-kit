@@ -165,3 +165,9 @@ def test_hooks_are_inheritable_from_defaults(base_document):
 
     assert job.cleanup.command == ("sh", "clean.sh")
     assert job.producer.command == ("sh", "export.sh")
+
+
+def test_unknown_archive_compression_is_rejected(base_document):
+    base_document["projects"][0]["jobs"][0]["archive_compression"] = "zstd"
+    with pytest.raises(ConfigError, match="archive_compression"):
+        build_settings(base_document)

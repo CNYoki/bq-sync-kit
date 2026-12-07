@@ -268,6 +268,61 @@ def _export_args(tmp_path: Path, **overrides: Any) -> argparse.Namespace:
     return argparse.Namespace(**values)
 
 
+# ---- 表结构核对 ----
+
+
+def test_verify_schema_accepts_the_real_table():
+    connection = FakeConnection(schema_responses())
+    asyncio.run(export.verify_schema(connection))
+
+
+def test_verify_schema_rejects_a_column_the_script_does_not_know():
+    """新加的列要么导、要么显式声明不导，不能默认忽略。"""
+    responses = schema_responses()
+    responses[0] = responses[0] + [("follower_count",)]
+    connection = FakeConnection(responses)
+
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(export.verify_schema(connection))
+    assert "follower_count" in str(excinfo.value)
+
+
+def test_verify_schema_rejects_a_missing_column():
+    responses = schema_responses()
+    responses[0] = [row for row in responses[0] if row[0] != "user_tags"]
+    connection = FakeConnection(responses)
+
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(export.verify_schema(connection))
+    assert "user_tags" in str(excinfo.value)
+
+
+def test_verify_schema_rejects_a_primary_key_that_is_not_the_paging_key():
+    """按 id 翻页的前提是 id 唯一，主键变了这个前提就没了。"""
+    responses = schema_responses()
+    responses[1] = [("checkpoint_name",), ("biz_key",)]
+    connection = FakeConnection(responses)
+
+    with pytest.raises(SystemExit) as excinfo:
+        asyncio.run(export.verify_schema(connection))
+    assert "漏行" in str(excinfo.value)
+
+
+def test_verify_schema_rejects_a_missing_table():
+    connection = FakeConnection([[]])
+
+    with pytest.raises(SystemExit):
+        asyncio.run(export.verify_schema(connection))
+
+
+def schema_responses() -> list:
+    """verify_schema 会先问两次 information_schema，喂它真实的答案。"""
+    return [
+        [(name,) for name in export.COLUMNS + export.IGNORED_COLUMNS],
+        [(export.KEY_COLUMN,)],
+    ]
+
+
 def _patch_connections(monkeypatch, connections: list[FakeConnection]) -> None:
     queue = deque(connections)
 
@@ -283,7 +338,8 @@ def test_dates_already_in_the_record_are_not_exported_again(
     """这个 job 不删源端，重复导出只能靠状态表挡。"""
     state = FakeConnection([[(1,)], [(date(2026, 8, 23),)]])
     source = FakeConnection(
-        [
+        schema_responses()
+        + [
             [(date(2026, 8, 23),), (date(2026, 8, 24),)],
             [make_row(7, "k7", datetime(2026, 8, 24, 9, 0))],
         ]
@@ -295,15 +351,17 @@ def test_dates_already_in_the_record_are_not_exported_again(
     manifest = json.loads((tmp_path / "manifest.json").read_text("utf-8"))
     assert [entry["segment_date"] for entry in manifest["files"]] == ["2026-08-24"]
     assert manifest["files"][0]["rows"] == 1
-    # 只对 08-24 发过取数请求，08-23 连查都没查。
-    assert len(source.queries) == 2
-    assert source.queries[1][1][1] == datetime(2026, 8, 24, 0, 0)
+    # 只对 08-24 发过取数请求，08-23 连查都没查（前两条是 verify_schema 的核对）。
+    data_queries = source.queries[2:]
+    assert len(data_queries) == 2
+    assert data_queries[1][1][1] == datetime(2026, 8, 24, 0, 0)
     assert state.closed and source.closed
 
 
 def test_no_record_check_exports_every_candidate_date(tmp_path: Path, monkeypatch):
     source = FakeConnection(
-        [
+        schema_responses()
+        + [
             [(date(2026, 8, 23),), (date(2026, 8, 24),)],
             [make_row(1, "k1", datetime(2026, 8, 23, 9, 0))],
             [make_row(2, "k2", datetime(2026, 8, 24, 9, 0))],
@@ -324,7 +382,8 @@ def test_no_record_check_exports_every_candidate_date(tmp_path: Path, monkeypatc
 def test_max_dates_limits_one_round(tmp_path: Path, monkeypatch):
     state = FakeConnection([[(1,)], []])
     source = FakeConnection(
-        [
+        schema_responses()
+        + [
             [(date(2026, 8, 23),), (date(2026, 8, 24),)],
             [make_row(1, "k1", datetime(2026, 8, 23, 9, 0))],
         ]
@@ -341,7 +400,7 @@ def test_max_dates_limits_one_round(tmp_path: Path, monkeypatch):
 def test_an_empty_day_is_left_out_of_the_manifest(tmp_path: Path, monkeypatch):
     """空文件登记进 manifest，这一天就会被状态表永久挡住。"""
     state = FakeConnection([[(1,)], []])
-    source = FakeConnection([[(date(2026, 8, 24),)], []])
+    source = FakeConnection(schema_responses() + [[(date(2026, 8, 24),)], []])
     _patch_connections(monkeypatch, [state, source])
 
     assert asyncio.run(export.command_export(_export_args(tmp_path))) == 0
@@ -391,7 +450,7 @@ def test_state_dsn_defaults_to_the_kit_state_database(monkeypatch, tmp_path: Pat
 def test_the_state_connection_uses_the_state_dsn(tmp_path: Path, monkeypatch):
     seen: list[str] = []
     state = FakeConnection([[(1,)], []])
-    source = FakeConnection([[]])
+    source = FakeConnection(schema_responses() + [[]])
     queue = deque([state, source])
 
     async def fake_connect(dsn: str):
