@@ -534,3 +534,63 @@ MANIFEST
     assert (second.skipped, second.archived, second.archive_failed) == (1, 1, 0)
     assert not source.exists()
     assert (blocker / "orders_2026-08-23.jsonl").is_file()
+
+
+async def test_late_rows_exported_to_the_same_path_are_loaded_and_cleaned(
+    tmp_path, producer_document
+):
+    """源端 cleanup 之后又补写了同一天的行，producer 会把它们导到同名文件里。
+
+    这份新内容必须上传并 cleanup；只按路径判断「已同步」的话它会被一直跳过，
+    源端那几行永远删不掉，每轮都被重新导出、重新归档一份。
+    """
+    runs = tmp_path / "producer_runs"
+    write_script(
+        tmp_path / "producer.sh",
+        f'''set -e
+n=$(cat "{runs}" 2>/dev/null || echo 0)
+echo $((n + 1)) > "{runs}"
+mkdir -p "$BQ_SYNC_ROOT/data"
+case "$n" in
+  0) printf '{{"id":1}}\\n{{"id":2}}\\n' > "$BQ_SYNC_ROOT/data/orders_2026-08-23.jsonl"; rows=2 ;;
+  1) printf '{{"id":3}}\\n' > "$BQ_SYNC_ROOT/data/orders_2026-08-23.jsonl"; rows=1 ;;
+  *) echo '{{"files": []}}' > "$BQ_SYNC_MANIFEST"; exit 0 ;;
+esac
+cat > "$BQ_SYNC_MANIFEST" <<MANIFEST
+{{"files": [{{"path": "data/orders_2026-08-23.jsonl",
+             "segment_date": "2026-08-23", "rows": $rows,
+             "cleanup_token": "day:2026-08-23"}}]}}
+MANIFEST
+''',
+    )
+    producer_document["projects"][0]["jobs"][0]["archive_dir"] = str(
+        tmp_path / "archive"
+    )
+    notifier = RecordingNotifier()
+    loader = FakeLoader()
+
+    first = await make_runner(producer_document, loader, notifier).run(
+        boundary_date=BOUNDARY
+    )
+    assert (first.succeeded, first.skipped, first.cleaned) == (1, 0, 1)
+
+    # 第二轮：同一路径、不同内容——要当成新文件上传并清理，而不是跳过。
+    second = await make_runner(producer_document, loader, notifier).run(
+        boundary_date=BOUNDARY
+    )
+    assert (second.succeeded, second.skipped, second.cleaned) == (1, 0, 1)
+    assert [call["path"].name for call in loader.calls] == [
+        "orders_2026-08-23.jsonl",
+        "orders_2026-08-23.jsonl",
+    ]
+    assert (tmp_path / "cleanup.log").read_text().count("day:2026-08-23") == 2
+
+    # 第三轮：源端已经清干净，producer 无产出，不再有上传或清理。
+    third = await make_runner(producer_document, loader, notifier).run(
+        boundary_date=BOUNDARY
+    )
+    assert (third.discovered, third.succeeded, third.cleaned) == (0, 0, 0)
+    assert len(loader.calls) == 2
+    assert (tmp_path / "cleanup.log").read_text().count("day:2026-08-23") == 2
+    assert len(list((tmp_path / "archive").iterdir())) == 2
+    assert not notifier.messages

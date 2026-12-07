@@ -508,15 +508,31 @@ class SyncRunner:
         )
         for file in files:
             try:
+                stat_before = file.path.stat()
+                digest = await asyncio.to_thread(self.digest_function, file.path)
+                stat_after = file.path.stat()
+                if (
+                    stat_before.st_size != stat_after.st_size
+                    or stat_before.st_mtime_ns != stat_after.st_mtime_ns
+                ):
+                    raise RuntimeError(f"计算摘要期间文件仍在写入: {file.path}")
+
+                # 只认「同路径且同内容」为已同步。producer 每次导出都写到同一个
+                # 按日期命名的路径，源端在 cleanup 之后又补写进来的迟到行会以同名
+                # 新内容再出现；只比路径的话它会被当成已同步跳过，既不上传也不
+                # cleanup，于是每轮被重新导出、重新归档一份，永远出不了循环。
                 if await self.repository.is_successful(
-                    job.project_name, job.job_name, file.path
+                    job.project_name,
+                    job.job_name,
+                    file.path,
+                    sha256=digest.sha256,
                 ):
                     summary.skipped += 1
                     logger.info("已同步，跳过: %s", file.path)
                     # 上一轮归档失败的文件在这里补做。
                     await self._archive_file(job, file, summary)
                     continue
-                await self._sync_one(job, file, summary)
+                await self._sync_one(job, file, summary, digest, stat_after.st_size)
             except Exception as exc:
                 # 单个文件出错不影响同一 job 内其他文件和其他项目。
                 summary.failed += 1
@@ -533,17 +549,13 @@ class SyncRunner:
         return summary
 
     async def _sync_one(
-        self, job: SyncJob, file: DiscoveredFile, summary: JobSummary
+        self,
+        job: SyncJob,
+        file: DiscoveredFile,
+        summary: JobSummary,
+        digest: FileDigest,
+        size: int,
     ) -> None:
-        stat_before = file.path.stat()
-        digest = await asyncio.to_thread(self.digest_function, file.path)
-        stat_after = file.path.stat()
-        if (
-            stat_before.st_size != stat_after.st_size
-            or stat_before.st_mtime_ns != stat_after.st_mtime_ns
-        ):
-            raise RuntimeError(f"计算摘要期间文件仍在写入: {file.path}")
-
         if (
             file.expected_rows is not None
             and file.expected_rows != digest.line_count
@@ -559,7 +571,7 @@ class SyncRunner:
             job_name=job.job_name,
             path=file.path,
             segment_date=file.segment_date,
-            size=stat_after.st_size,
+            size=size,
             sha256=digest.sha256,
             target_table=file.target_table or job.target_table,
             expected_rows=file.expected_rows,

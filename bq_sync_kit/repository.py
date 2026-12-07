@@ -191,18 +191,32 @@ class SyncRepository:
                 )
 
     async def is_successful(
-        self, project_name: str, job_name: str, path: Path
+        self,
+        project_name: str,
+        job_name: str,
+        path: Path,
+        *,
+        sha256: str | None = None,
     ) -> bool:
+        """这个路径是否已经同步成功。
+
+        传了 sha256 时还要求内容一致：同一路径换了内容（producer 把迟到的行
+        导到同名文件里）不算已同步，交给 reserve_attempt 按新文件重新登记。
+        """
         table = self.table
         async with self.engine.connect() as connection:
-            status = await connection.scalar(
-                select(table.c.status).where(
-                    table.c.project_name == project_name,
-                    table.c.job_name == job_name,
-                    table.c.file_key == compute_file_key(path),
+            record = (
+                await connection.execute(
+                    select(table.c.status, table.c.file_sha256).where(
+                        table.c.project_name == project_name,
+                        table.c.job_name == job_name,
+                        table.c.file_key == compute_file_key(path),
+                    )
                 )
-            )
-        return status == STATUS_SUCCESS
+            ).first()
+        if record is None or record.status != STATUS_SUCCESS:
+            return False
+        return sha256 is None or record.file_sha256 == sha256
 
     async def reserve_attempt(
         self, metadata: FileSyncMetadata, *, cleanup_required: bool = False
